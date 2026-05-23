@@ -233,7 +233,7 @@ class Config:
     N_WAY           = 5         # Fixed 5-way episodes for meta-training
     K_SHOT          = 5
     Q_QUERY         = 15
-    JOINT_EPISODES = 100 if FAST_MODE else 12000    # Set to 12,000 episodic meta-training steps per USER request
+    JOINT_EPISODES = 100 if FAST_MODE else 20000    # Set to 12,000 episodic meta-training steps per USER request
     NUM_EPISODES    = JOINT_EPISODES
     EVAL_INTERVAL   = 20 if FAST_MODE else 500
     VAL_EPISODES    = 5 if FAST_MODE else 200
@@ -243,42 +243,42 @@ class Config:
     # ── CPRNet Hyperparameters ──
     T_REFINE        = 3         # Refinement iterations
     D_H             = 128       # Attention hidden dim
-    TAU_INIT        = 1.0       # was 0.1 
-    TAU_MIN         = 0.07      # τ floor — prevents over-confident 1-shot prototypes
+    TAU_INIT        = 0.1
+    TAU_MIN         = 0.03
     TAU_C           = 0.07      # Contrastive temperature
-    ALPHA           = 0.20      # Contrastive loss weight (reduced from 0.3; enough for ablation signal)
-    BETA            = 0.05      # Dispersion loss weight  (reduced from 0.1; enough for ablation signal)
-    DELTA           = -0.5      # was -0.2 
-    STAGE2_RAMP     = 500       # was 1000 (if total episodes < 5000) 
+    ALPHA           = 0.3
+    BETA            = 0.1
+    DELTA           = -0.2
+    STAGE2_RAMP     = 20000
     REFINE_ALPHA    = 0.1       # NEW
 
     # ── Phase 2 loss amplification ──
     # no_phase2 was n.s. in ablation — amplify Phase 2 loss terms so
     # contrastive + dispersion gradients are strong enough to matter.
-    LAMBDA_PHASE2   = 1.5       # Multiplier on Phase 2 contrastive+dispersion
+    LAMBDA_PHASE2   = 1.0
 
     # ── Partial backbone freeze in Phase 2 ──
     # Freeze lower layers (conv1, bn1, layer1, layer2) to preserve well-
     # converged low-level features; keep upper layers (layer3, layer4)
     # trainable for task-level adaptation.
-    FREEZE_LOWER_BACKBONE = True
+    FREEZE_LOWER_BACKBONE = False
 
     # ── Hard example mining for Phase 2 ──
     # Fraction of Phase 2 episodes that sample from the hardest classes
     # (those with lowest recent episode accuracy). Curriculum: easy → hard.
-    HARD_EXAMPLE_RATIO = 0.3
+    HARD_EXAMPLE_RATIO = 0.0
 
     # ── K-shot sampling bias for Phase 2 ──
     # 25 % of training episodes use K=1 to strengthen 1-shot evaluation;
     # remaining 75 % sample K uniformly from {1, 3, 5, 10} so that the
     # GRU and attention modules receive enough multi-shot episodes to
     # learn meaningful refinement (50 % bias caused them to be undertrained).
-    K_SHOT_BIAS_1   = 0.25      # Probability of forced K=1 during Phase 2
-    K_SHOT_POOL     = [1, 3, 5, 10]  # Pool for non-biased episodes (includes K=1)
+    K_SHOT_BIAS_1   = 0.0
+    K_SHOT_POOL     = [5]
 
     # ── Optimiser ──
     LR_PHASE1       = 0.01      # SGD for phase 1 pretraining
-    LR_BACKBONE_S2  = 5e-5      # Phase 2 backbone lr (5× increase: logs showed plateau at 1e-5)
+    LR_BACKBONE_S2  = 1e-5      # Phase 2 backbone lr (5× increase: logs showed plateau at 1e-5)
     LR_MODULES      = 1e-3      # Phase 2 attention/refinement lr
     WEIGHT_DECAY    = 5e-4
     GRAD_CLIP       = 2.0
@@ -909,8 +909,6 @@ class ResNet18Backbone(nn.Module):
         self.avgpool = nn.AdaptiveAvgPool2d(1)
 
     def forward(self, x):
-        if x.shape[-1] < 224:
-            x = F.interpolate(x, size=(224, 224), mode='bilinear', align_corners=False)
         x = self.maxpool(self.relu(self.bn1(self.conv1(x))))
         x = self.layer1(x); x = self.layer2(x)
         x = self.layer3(x); x = self.layer4(x)
@@ -939,13 +937,7 @@ class Phase1Model(nn.Module):
 class AttentionPrototype(nn.Module):
     def __init__(self, d=512, d_h=128):
         super().__init__()
-        self.attn = nn.MultiheadAttention(
-            embed_dim=d, 
-            num_heads=4, 
-            dropout=0.1,
-            batch_first=True
-        )
-        self.tau = nn.Parameter(torch.tensor(1.0))
+        self.w = nn.Linear(d, 1, bias=False)
 
     def forward(self, support_emb, support_labels):
         classes = torch.unique(support_labels)
@@ -953,14 +945,11 @@ class AttentionPrototype(nn.Module):
         for c in classes:
             mask = support_labels == c
             embs = support_emb[mask]
-            proto_init = embs.mean(dim=0).unsqueeze(0).unsqueeze(0)
-            embs_seq = embs.unsqueeze(0)
-            
-            new_proto, attn_w = self.attn(proto_init, embs_seq, embs_seq)
-            proto = new_proto.squeeze(0).squeeze(0)
-            
+            scores = self.w(embs)
+            weights = F.softmax(scores, dim=0)
+            proto = (weights * embs).sum(0)
             prototypes.append(F.normalize(proto, dim=0))
-            attn_weights_all[c.item()] = attn_w.squeeze(0).squeeze(0).detach()
+            attn_weights_all[c.item()] = weights.squeeze(1).detach()
         return torch.stack(prototypes), classes, attn_weights_all
 
 
@@ -977,7 +966,6 @@ class PrototypeRefinement(nn.Module):
     def forward(self, prototypes, query_emb, tau):
         sim = torch.mm(query_emb, prototypes.t()) / tau
         assignments = F.softmax(sim, dim=1)
-        assignments = assignments / assignments.sum(dim=0, keepdim=True).clamp(min=1e-5)
         ref_signal = torch.mm(assignments.t(), self.W_ref(query_emb))
         updated = self.gru(ref_signal, prototypes)
         return F.normalize(updated, p=2, dim=1)
@@ -1193,13 +1181,14 @@ class HardNegativeContrastiveLoss(nn.Module):
         if valid.sum() == 0: return torch.tensor(0.0, device=device, requires_grad=True)
         return -mean_log[valid].mean()
 
-def prototype_dispersion_loss(prototypes, delta=-0.2):
+def prototype_dispersion_loss(prototypes, margin=1.5):
     N = prototypes.size(0)
     if N <= 1: return torch.tensor(0.0, device=prototypes.device)
-    protos_n = F.normalize(prototypes, dim=1)
-    sim_mat = torch.mm(protos_n, protos_n.t())
+    protos_n = F.normalize(prototypes.float(), dim=1)
+    diff = protos_n.unsqueeze(0) - protos_n.unsqueeze(1)
+    dist = diff.norm(dim=2)
     mask = 1.0 - torch.eye(N, device=prototypes.device)
-    violations = F.relu(sim_mat - delta) ** 2
+    violations = F.relu(margin - dist)
     return (violations * mask).sum() / (N * (N - 1))
 
 
@@ -1521,13 +1510,13 @@ def train(config):
             all_labels = torch.cat([sup_lbls, qry_lbls], dim=0)
 
             L_proto = multi_iteration_proto_loss(all_logits, qry_local, config.T_REFINE)
-            z_emb = model.proj_head(all_emb)
+            z_emb = F.normalize(all_emb.float(), dim=1)
             L_contrast = contrast_fn(z_emb, all_labels)
-            L_disp = prototype_dispersion_loss(proto_hist[-1], delta=config.DELTA)
+            L_disp = prototype_dispersion_loss(proto_hist[-1])
 
             cls_loss, con_loss, disp_loss = L_proto.item(), L_contrast.item(), L_disp.item()
             print(f"cls={cls_loss:.4f} con={con_loss:.4f} disp={disp_loss:.4f}")
-            loss = L_proto + ramp * config.LAMBDA_PHASE2 * (config.ALPHA * L_contrast + config.BETA * L_disp)
+            loss = L_proto + config.ALPHA * L_contrast + config.BETA * L_disp
             preds = all_logits[-1].argmax(1)
             acc = (preds == qry_local).float().mean().item()
 
@@ -2087,9 +2076,9 @@ def phase2_train(mdl, trn_ds, cfg, episodes=None, use_con=True, use_disp=True, v
             if use_con:
                 z = F.normalize(mdl.proj_head(ae), dim=1)
                 all_l = torch.cat([sl, ql])
-                loss = loss + ramp * cfg.LAMBDA_PHASE2 * cfg.ALPHA * _contrastive_loss(z, all_l, cfg.TAU_C)
+                loss = loss + cfg.ALPHA * _contrastive_loss(z, all_l, cfg.TAU_C)
             if use_disp:
-                loss = loss + ramp * cfg.LAMBDA_PHASE2 * cfg.BETA * prototype_dispersion_loss(phist[-1], delta=cfg.DELTA)
+                loss = loss + cfg.BETA * prototype_dispersion_loss(phist[-1])
         # NaN guard
         if torch.isnan(loss) or torch.isinf(loss):
             opt.zero_grad()
